@@ -3,21 +3,15 @@ using CrosswordServer.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// ОБЯЗАТЕЛЬНО ДЛЯ RENDER
-//builder.Host.ConfigureHostOptions(options =>
-//{
-//    //options.DisableFileSystemWatcher = true;
-//});
-
 // Минимальные эндпоинты — без контроллеров
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
-//builder.Services.AddHealthChecks();
-
 
 // Хранилище игр
 builder.Services.AddSingleton<GameStorage>();
 
+// Порт: на Amvera по умолчанию 80, локально — 5270
+// (можно задать переменную PORT=5270 в кабинете Amvera или оставить как есть)
 var port = Environment.GetEnvironmentVariable("PORT") ?? "5270";
 
 builder.WebHost.ConfigureKestrel(options =>
@@ -26,11 +20,8 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 var app = builder.Build();
-// Добавляем стандартный Health Check
-//app.MapHealthChecks("/health");
+
 app.MapGet("/health", () => Results.Ok("Healthy"));
-
-
 
 // Swagger только в Development
 if (app.Environment.IsDevelopment())
@@ -44,6 +35,71 @@ app.MapGet("/", () => "Server is running!");
 
 // Хранилище
 var storage = app.Services.GetRequiredService<GameStorage>();
+
+// ==========================
+// АДМИНИСТРИРОВАНИЕ ЧАТА
+// ==========================
+
+// Пароли берём из переменных окружения (на Amvera — вкладка «Переменные», тип «Секрет»)
+var AdminPasswords = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{
+    ["яся"] = Environment.GetEnvironmentVariable("ADMIN_PASSWORD_YASYA") ?? "",
+    ["kit"] = Environment.GetEnvironmentVariable("ADMIN_PASSWORD_KIT") ?? ""
+};
+
+var Admins = new HashSet<string>(AdminPasswords.Keys, StringComparer.OrdinalIgnoreCase);
+
+// token -> ник админа (живёт до перезапуска сервера)
+var AdminSessions = new Dictionary<string, string>(StringComparer.Ordinal);
+
+// муты: ник -> до какого времени
+var Mutes = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+// баны: ник
+var Banned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+// после этого времени старые сообщения не отдаём (команда /clear)
+DateTime LastChatClearAt = DateTime.MinValue;
+
+object chatSync = new();
+
+bool IsAdmin(string? name) =>
+    !string.IsNullOrWhiteSpace(name) && Admins.Contains(name);
+
+// команда только от реального админа: имя из списка + валидный токен
+bool IsAuthorizedAdmin(ChatMessage m) =>
+    IsAdmin(m.Player) &&
+    !string.IsNullOrEmpty(m.Token) &&
+    AdminSessions.TryGetValue(m.Token, out var owner) &&
+    string.Equals(owner, m.Player, StringComparison.OrdinalIgnoreCase);
+
+bool DeleteMessage(string id)
+{
+    lock (chatSync)
+    {
+        var msg = storage.GlobalChat.FirstOrDefault(x => x.Id == id);
+        if (msg == null) return false;
+        storage.GlobalChat.Remove(msg);
+        return true;
+    }
+}
+
+void AddSystemMessage(string text, string? recipient = null)
+{
+    lock (chatSync)
+    {
+        storage.GlobalChat.Add(new ChatMessage
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Player = "СИСТЕМА",
+            Recipient = recipient,
+            Time = DateTime.UtcNow,
+            Text = text
+        });
+
+        if (storage.GlobalChat.Count > 200)
+            storage.GlobalChat.RemoveRange(0, storage.GlobalChat.Count - 200);
+    }
+}
 
 // ==========================
 // ЭНДПОИНТЫ
@@ -64,6 +120,9 @@ app.MapGet("/games", () =>
 
 app.MapPost("/game/create", (CreateGameRequest req) =>
 {
+    if (Banned.Contains(req.CreatorName))
+        return Results.Conflict("Вы заблокированы администратором");
+
     var game = storage.CreateGame(req.CreatorName, req.Difficulty);
     return Results.Ok(new
     {
@@ -77,6 +136,9 @@ app.MapPost("/game/create", (CreateGameRequest req) =>
 
 app.MapPost("/game/join", (JoinGameRequest req) =>
 {
+    if (Banned.Contains(req.PlayerName))
+        return Results.Conflict("Вы заблокированы администратором");
+
     var ok = storage.JoinGame(req.GameId, req.PlayerName);
     if (!ok)
         return Results.NotFound("Игра не найдена");
@@ -87,7 +149,7 @@ app.MapPost("/game/join", (JoinGameRequest req) =>
         gameId = g.GameId,
         seed = g.Seed,
         creator = g.CreatorName,
-        difficulty = g.Difficulty,   // ⭐ ДОБАВЛЕНО
+        difficulty = g.Difficulty,
         players = g.Players.Select(p => p.PlayerName).ToList(),
         status = g.Status.ToString()
     });
@@ -202,77 +264,144 @@ app.MapGet("/results/{id}", (string id) =>
 });
 
 // ==========================
+// АДМИН-АВТОРИЗАЦИЯ ЧАТА
+// ==========================
+
+app.MapPost("/chat/auth", (AuthRequest req) =>
+{
+    if (string.IsNullOrWhiteSpace(req.Player) ||
+        !AdminPasswords.TryGetValue(req.Player, out var pass) ||
+        string.IsNullOrEmpty(pass) || pass != req.Password)
+        return Results.Unauthorized();
+
+    var token = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+    lock (chatSync) AdminSessions[token] = req.Player;
+
+    return Results.Ok(new { token });
+});
+
+// ==========================
 // ЧАТ
 // ==========================
-
-//app.MapPost("/chat", (ChatMessage msg) =>
-//{
-//    msg.Time = DateTime.UtcNow;
-//    storage.GlobalChat.Add(msg);
-//    return Results.Ok();
-//});
-
-//app.MapGet("/chat", () =>
-//{
-//    return Results.Ok(storage.GlobalChat.OrderBy(m => m.Time));
-//});
-
-// ==========================
-// ЧАТ
-// ==========================
-
-//app.MapPost("/chat", (ChatMessage msg) =>
-//{
-//    msg.Time = DateTime.UtcNow;
-//    msg.Id = Guid.NewGuid().ToString("N");
-
-//    msg.Recipient = string.IsNullOrWhiteSpace(msg.Recipient) ? null : msg.Recipient.Trim();
-
-//    storage.GlobalChat.Add(msg);
-
-//    if (storage.GlobalChat.Count > 200)
-//        storage.GlobalChat.RemoveRange(0, storage.GlobalChat.Count - 200);
-
-//    return Results.Ok();
-//});
 
 app.MapPost("/chat", (ChatMessage msg) =>
 {
     msg.Time = DateTime.UtcNow;
+    msg.Id = Guid.NewGuid().ToString("N");
 
-    // Чистим ник от пробелов, чтобы "@Вася" и "Вася " совпадали
     msg.Recipient = string.IsNullOrWhiteSpace(msg.Recipient) ? null : msg.Recipient.Trim();
 
-    storage.GlobalChat.Add(msg);
+    string text = msg.Text ?? "";
 
-    // Не даём чату расти бесконечно — память на Render ограничена
-    if (storage.GlobalChat.Count > 200)
-        storage.GlobalChat.RemoveRange(0, storage.GlobalChat.Count - 200);
+    // забаненным писать нельзя вообще
+    if (Banned.Contains(msg.Player))
+        return Results.Ok();
+
+    // команды админа: в чат не попадают, обрабатываются сервером
+    if (IsAdmin(msg.Player) && text.StartsWith("/"))
+    {
+        // самозванец без токена: команду тихо съедаем
+        if (!IsAuthorizedAdmin(msg))
+            return Results.Ok();
+
+        var parts = text.Split(' ', 2);
+        var cmd = parts[0].ToLowerInvariant();
+        string arg = parts.Length > 1 ? parts[1].Trim() : "";
+
+        switch (cmd)
+        {
+            case "/mute":   // /mute ник 5 — мут в минутах
+                {
+                    var a = arg.Split(' ');
+                    if (a.Length >= 2 && int.TryParse(a[1], out int minutes) && minutes > 0)
+                    {
+                        lock (chatSync) Mutes[a[0]] = DateTime.UtcNow.AddMinutes(minutes);
+                        AddSystemMessage($"{a[0]} в муте на {minutes} мин (админ: {msg.Player})");
+                    }
+                    break;
+                }
+
+            case "/unmute": // /mute ник
+                lock (chatSync) Mutes.Remove(arg);
+                break;
+
+            case "/del":    // /del <id сообщения>
+                DeleteMessage(arg);
+                break;
+
+            case "/clear":  // очистить чат у всех
+                LastChatClearAt = DateTime.UtcNow;
+                break;
+
+            case "/ban":    // бан: не может писать и заходить в игры
+                if (!string.IsNullOrWhiteSpace(arg))
+                {
+                    Banned.Add(arg);
+                    AddSystemMessage($"{arg} забанен (админ: {msg.Player})");
+                }
+                break;
+
+            case "/unban":
+                Banned.Remove(arg);
+                break;
+        }
+
+        return Results.Ok();
+    }
+
+    // мут: игроку уходит личное системное сообщение, остальным — ничего
+    lock (chatSync)
+    {
+        if (Mutes.TryGetValue(msg.Player, out var until) && DateTime.UtcNow < until)
+        {
+            AddSystemMessage($"Вы в муте до {until.ToLocalTime():HH:mm}", msg.Player);
+            return Results.Ok();
+        }
+
+        storage.GlobalChat.Add(msg);
+
+        // Не даём чату расти бесконечно — память ограничена
+        if (storage.GlobalChat.Count > 200)
+            storage.GlobalChat.RemoveRange(0, storage.GlobalChat.Count - 200);
+    }
 
     return Results.Ok();
 });
 
 app.MapGet("/chat", (string? player) =>
 {
-    IEnumerable<ChatMessage> visible;
+    List<ChatMessage> snapshot;
+    DateTime clearAt = LastChatClearAt;
 
-    if (string.IsNullOrWhiteSpace(player))
+    lock (chatSync)
+        snapshot = storage.GlobalChat.ToList();
+
+    IEnumerable<ChatMessage> visible = snapshot
+        .Where(m => m.Time >= clearAt)              // после /clear старые не отдаём
+        .Where(m => !Banned.Contains(m.Player));    // сообщения забаненных не показываем
+
+    if (!string.IsNullOrWhiteSpace(player))
     {
-        // Без имени — отдаём только общие сообщения (для совместимости)
-        visible = storage.GlobalChat.Where(m => string.IsNullOrEmpty(m.Recipient));
-    }
-    else
-    {
-        // Фильтрация: общие + личные этому игроку + его собственные
-        visible = storage.GlobalChat.Where(m =>
+        // общие + личные этому игроку + его собственные
+        visible = visible.Where(m =>
             string.IsNullOrEmpty(m.Recipient) ||
             string.Equals(m.Recipient, player, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(m.Player, player, StringComparison.OrdinalIgnoreCase));
     }
+    else
+    {
+        // Без имени — отдаём только общие сообщения (для совместимости)
+        visible = visible.Where(m => string.IsNullOrEmpty(m.Recipient));
+    }
 
-    return Results.Ok(visible.OrderBy(m => m.Time));
+    var result = visible.OrderBy(m => m.Time).ToList();
+
+    // токены наружу не уходим
+    foreach (var m in result)
+        m.Token = null;
+
+    return Results.Ok(result);
 });
-
 
 // ==========================
 // PING
@@ -281,3 +410,5 @@ app.MapGet("/chat", (string? player) =>
 app.MapGet("/ping", () => Results.Ok("pong"));
 
 app.Run();
+
+public record AuthRequest(string Player, string Password);
