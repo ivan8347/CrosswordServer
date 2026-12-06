@@ -3,11 +3,12 @@
   toolchain:
     name: dotnet
     version: 8.0
-
+build:
+  image: null
 run:
   persistenceMount: /data
   image: null
-  command: dotnet /app/publish/CrosswordServer.dll
+  buildFileName: publish/CrosswordServer
   containerPort: 5270
   singleton: false
   zeroDowntime: true
